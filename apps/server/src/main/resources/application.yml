@@ -1,0 +1,105 @@
+# ESQueryStudio 独立服务配置。
+#
+# 宿主模式（默认形态）：
+#   nginx 按路径转发到本服务；登录复用宿主应用 JWT，菜单/授权读写宿主的
+#   用户/角色/菜单表；连接同步与菜单供给全部由本服务自己的后台任务完成。
+server:
+  # 本地回环监听，对外只经 nginx 暴露
+  port: ${ES_CONSOLE_PORT:7792}
+  address: ${ES_CONSOLE_ADDRESS:127.0.0.1}
+  servlet:
+    # 与宿主同域不同端口，靠 context-path 让 nginx 按前缀转发（无前缀时留空）
+    context-path: ${ES_CONSOLE_CONTEXT_PATH:/quotehub/es}
+
+spring:
+  application:
+    # 自举档案目录 ~/.esquerystudio/<name>（control-mode=auto 时使用）
+    name: esquerystudio-server
+  main:
+    banner-mode: off
+  # 宿主授权库（MySQL）：用户 / 角色 / 权限 / 菜单
+  datasource:
+    url: ${HOST_DB_URL:jdbc:mysql://127.0.0.1:3306/host?useUnicode=true&characterEncoding=utf8&useSSL=false&serverTimezone=Asia/Shanghai}
+    username: ${HOST_DB_USERNAME:}
+    password: ${HOST_DB_PASSWORD:}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    hikari:
+      maximum-pool-size: ${ES_CONSOLE_DB_POOL_SIZE:10}
+      minimum-idle: 1
+      connection-timeout: 5000
+  # 与宿主共用 Redis：按 host.auth.blacklist-prefix 检查令牌撤销
+  redis:
+    host: ${REDIS_HOST:127.0.0.1}
+    port: ${REDIS_PORT:6379}
+    password: ${REDIS_PASSWORD:}
+    database: ${REDIS_DATABASE:0}
+    timeout: 3000ms
+  # 控制集群（连接档案 / 内置用户 / 审计 / 监控历史）；宿主模式下与宿主指向同一套 ES
+  elasticsearch:
+    uris: ${ES_CONSOLE_CONTROL_URIS:http://localhost:9200}
+
+host:
+  auth:
+    # 必须与宿主签发 token 的 jwt.secret 完全一致（HS256，至少 32 字节）
+    jwt-secret: ${HOST_JWT_SECRET:}
+    # 宿主 token 的撤销黑名单前缀；留空则只验签不查撤销
+    blacklist-prefix: ${HOST_TOKEN_BLACKLIST_PREFIX:}
+  infra:
+    # 宿主连接中心根地址；为空则本服务不做连接同步（只用手工连接档案）
+    sync-url: ${HOST_INFRA_SYNC_URL:}
+    # 内部同步共享令牌（请求头 X-Host-Sync-Token），不要下发到浏览器
+    sync-token: ${HOST_INFRA_SYNC_TOKEN:}
+    # 内部同步接口路径（相对 sync-url）
+    sync-path: ${HOST_INFRA_SYNC_PATH:/quotehub/infra/internal/sync/es-connections}
+  # 宿主授权表名（默认与常见后台脚手架一致）
+  tables:
+    user: ${HOST_TABLE_USER:sys_user}
+    role: ${HOST_TABLE_ROLE:sys_role}
+    user-role: ${HOST_TABLE_USER_ROLE:sys_user_role}
+    menu: ${HOST_TABLE_MENU:sys_menu}
+    role-menu: ${HOST_TABLE_ROLE_MENU:sys_role_menu}
+
+esquerystudio:
+  elasticsearch:
+    # console 模式：装配全套控制台（多集群/控制面 API/静态资源入口）
+    mode: console
+    # 对外提供控制台 Web 端点与静态页面
+    web-enabled: true
+    console:
+      # spring：本服务自带的 RestHighLevelClient（spring.elasticsearch.uris）钉死为控制集群，
+      # 不再出现 Setup 向导；控制集群不可达时控制面接口报 503，绝不回落重绑。
+      control-mode: spring
+      # 控制集群也住着业务索引，保持可见
+      host-cluster-visible: true
+      # 连接/用户/审计/MCP key 统一落控制集群 ES；与宿主共用控制面索引
+      # （es_console_conn / es_console_user / es_console_ops_audit / es_console_monitor）。
+      store: control-es
+      # 连接档案后台探活（列表/顶栏状态点）
+      conn-probe-enabled: ${ES_CONSOLE_CONN_PROBE_ENABLED:true}
+      # 连接中心自动同步：infra → 本服务 ConnStore → 连接菜单供给
+      conn-sync:
+        enabled: true
+        interval-seconds: ${ES_CONSOLE_CONN_SYNC_INTERVAL_SECONDS:3600}
+        initial-delay-seconds: ${ES_CONSOLE_CONN_SYNC_INITIAL_DELAY_SECONDS:30}
+        min-role: ${ES_CONSOLE_CONN_SYNC_MIN_ROLE:VIEWER}
+      # 与宿主共享控制面索引：升级/迁移时四个索引名必须逐字一致，否则连接/审计/监控历史“消失”
+      conn-index-name: es_console_conn
+      monitor:
+        index-name: es_console_monitor
+      auth:
+        user-index-name: es_console_user
+        ops-audit-index-name: es_console_ops_audit
+        # 多实例/重启后仍能解开连接密码：与宿主共享同一个 32 字节 base64 密钥
+        conn-secret: ${ES_CONSOLE_CONN_SECRET:}
+        # 内置 token HMAC 密钥；不配置则每次启动随机生成
+        token-secret: ${ES_CONSOLE_TOKEN_SECRET:}
+        # 有宿主委托时必须显式关闭内置登录：否则默认兜底账号 admin/esquerystudio
+        # 可绕过宿主鉴权直接拿到本地 ADMIN（grantedPages=null 绕过全部页面门）
+        builtin-login-enabled: false
+  mcp:
+    # 统一内层简洁路径：对外 https://host/quotehub/es/mcp（含 context-path）
+    path: ${ES_CONSOLE_MCP_PATH:/mcp}
+    # MCP key 管理端点
+    enabled: ${ES_CONSOLE_MCP_ENABLED:true}
+    # MCP key 落盘加密主密钥；与宿主共享时 MCP key 才能跨服务/重启解密
+    key-encryption-key: ${ES_CONSOLE_MCP_KEY_ENCRYPTION_KEY:}
