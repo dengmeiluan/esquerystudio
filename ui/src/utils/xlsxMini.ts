@@ -50,8 +50,30 @@ export function zipStore(files: ZipEntry[]): Uint8Array {
 }
 
 /* ── XML ── */
+/** XML 1.0 禁止字符（保留合法的 \t 0x09 / \n 0x0A / \r 0x0D） */
+// eslint-disable-next-line no-control-regex
+const XML_INVALID_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
+const MAX_CELL_CHARS = 32767;
+const MAX_SHEET_NAME_CHARS = 31;
+
+function stripXmlInvalid(s: string): string {
+  return String(s).replace(XML_INVALID_RE, '');
+}
+
+/** 按 UTF-16 码元上限安全截断，避免切在高代理（0xD800-0xDBFF）处产生孤立代理 */
+function truncateUtf16(s: string, max: number): string {
+  if (max <= 0) return '';
+  if (s.length <= max) return s;
+  const last = s.charCodeAt(max - 1);
+  return s.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max);
+}
+
+function xmlEscSanitized(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
 function xmlEsc(s: string): string {
-  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return xmlEscSanitized(stripXmlInvalid(s));
 }
 /** 0→A、25→Z、26→AA（ECMA-376 列引用） */
 export function colLetter(i: number): string {
@@ -64,7 +86,8 @@ function sheetXml(head: string[], rows: any[][]): string {
   const cell = (r: number, c: number, v: any): string => {
     if (v === null || v === undefined || v === '') return '';
     if (typeof v === 'number' && Number.isFinite(v)) return `<c r="${colLetter(c)}${r}"><v>${v}</v></c>`;
-    return `<c r="${colLetter(c)}${r}" t="inlineStr"><is><t xml:space="preserve">${xmlEsc(String(v))}</t></is></c>`;
+    const text = truncateUtf16(stripXmlInvalid(String(v)), MAX_CELL_CHARS);
+    return `<c r="${colLetter(c)}${r}" t="inlineStr"><is><t xml:space="preserve">${xmlEscSanitized(text)}</t></is></c>`;
   };
   const rowXml = (r: number, cells: string[]) => `<row r="${r}">${cells.join('')}</row>`;
   const lines = [
@@ -81,10 +104,28 @@ const XML_HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
 
 interface XlsxSheet { name: string; head: string[]; rows: any[][] }
 
-/** sheets → xlsx 字节（sheet 名按 ECMA-376 限制清洗：≤31 字符、去 []:*?/\） */
+function sanitizeSheetNames(sheets: XlsxSheet[]): string[] {
+  const used = new Set<string>();
+  return sheets.map((s, i) => {
+    const cleaned = stripXmlInvalid(s.name ?? '')
+      .replace(/[\[\]:*?/\\]/g, '_')
+      .replace(/^'+|'+$/g, '');
+    const base = truncateUtf16(cleaned, MAX_SHEET_NAME_CHARS).replace(/'+$/g, '') || `Sheet${i + 1}`;
+    let name = base;
+    let k = 2;
+    while (used.has(name.toLowerCase())) {
+      const suffix = `_${k++}`;
+      const prefix = truncateUtf16(base, MAX_SHEET_NAME_CHARS - suffix.length);
+      name = `${prefix}${suffix}`;
+    }
+    used.add(name.toLowerCase());
+    return name;
+  });
+}
+
+/** sheets → xlsx 字节（sheet 名按 ECMA-376 限制清洗：≤31 字符、去 []:*?/\ 与首尾单引号、大小写不敏感去重） */
 export function buildXlsx(sheets: XlsxSheet[]): Uint8Array {
-  const safe = (n: string) => (n.replace(/[\[\]:*?/\\]/g, '_').slice(0, 31) || 'Sheet1');
-  const names = sheets.map(s => safe(s.name));
+  const names = sanitizeSheetNames(sheets);
   const files: ZipEntry[] = [
     { name: '[Content_Types].xml', data: enc(XML_HEAD + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' + names.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('') + '</Types>') },
     { name: '_rels/.rels', data: enc(XML_HEAD + '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>') },

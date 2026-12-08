@@ -83,4 +83,122 @@ describe('buildXlsx 字节级（235 批）', () => {
     const wb2 = parseZip(buf2).find(e => e.name === 'xl/workbook.xml')!.text;
     expect(wb2).toContain('name="a_b__c_d_e_f"');
   });
+
+  it('XML 1.0 非法控制字符清洗（剥离 \\x00/\\x0b/\\x0c/\\x1b/\\uFFFE/\\uFFFF，保留 \\t/\\n/\\r）', () => {
+    const ansi = '\x1b[31mERROR\x1b[0m';
+    const ctrl = 'a\x00b\x01c\x08d\x0be\x0cf\x0eg\x1fh\uFFFEi\uFFFFj';
+    const legalWs = 'keep\tcol\nline\rcr';
+    const buf = buildXlsx([
+      {
+        name: 'log\x00sheet\x1b',
+        head: ['h\x001', 'h\x1b2', 'ws'],
+        rows: [[ansi, ctrl, legalWs]],
+      },
+    ]);
+    const entries = parseZip(buf);
+    const wb = entries.find(e => e.name === 'xl/workbook.xml')!.text;
+    const sheet = entries.find(e => e.name === 'xl/worksheets/sheet1.xml')!.text;
+    // eslint-disable-next-line no-control-regex
+    const invalidXmlRe = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/;
+
+    expect(wb).not.toMatch(invalidXmlRe);
+    expect(sheet).not.toMatch(invalidXmlRe);
+    expect(wb).toContain('name="logsheet"');
+    expect(sheet).toContain('<t xml:space="preserve">h1</t>');
+    expect(sheet).toContain('<t xml:space="preserve">h2</t>');
+    expect(sheet).toContain('<t xml:space="preserve">[31mERROR[0m</t>');
+    expect(sheet).toContain('<t xml:space="preserve">abcdefghij</t>');
+    expect(sheet).toContain(`<t xml:space="preserve">${legalWs}</t>`);
+  });
+
+  it('ECMA-376 单格 32,767 字符上限与 UTF-16 代理对安全截断', () => {
+    const extractTexts = (xml: string) =>
+      Array.from(xml.matchAll(/<t xml:space="preserve">([\s\S]*?)<\/t>/g), m => m[1]);
+
+    const exact = 'e'.repeat(32767);
+    const overAscii = 'x'.repeat(33000);
+    const splitEmoji = 'a'.repeat(32766) + '😀' + 'z'; // 第 32,767 码元为高代理 0xD83D
+    const fitEmoji = 'a'.repeat(32765) + '😀' + 'z';   // 第 32,766-32,767 码元为完整代理对
+    const ctrlBeforeMax = '\x00\x1b' + 'b'.repeat(32767);
+
+    const buf = buildXlsx([
+      {
+        name: 'long',
+        head: ['h'.repeat(33000)],
+        rows: [[exact], [overAscii], [splitEmoji], [fitEmoji], [ctrlBeforeMax]],
+      },
+    ]);
+    const sheet = parseZip(buf).find(e => e.name === 'xl/worksheets/sheet1.xml')!.text;
+    const [headText, exactText, overText, splitText, fitText, ctrlText] = extractTexts(sheet);
+
+    expect(headText.length).toBe(32767);
+    expect(exactText).toBe(exact);
+    expect(overText.length).toBe(32767);
+    expect(overText).toBe('x'.repeat(32767));
+    expect(splitText.length).toBe(32766);
+    expect(splitText).toBe('a'.repeat(32766));
+    expect(splitText).not.toContain('\uFFFD');
+    const lastCode = splitText.charCodeAt(splitText.length - 1);
+    expect(lastCode < 0xd800 || lastCode > 0xdbff).toBe(true);
+    expect(fitText.length).toBe(32767);
+    expect(fitText).toBe('a'.repeat(32765) + '😀');
+    expect(ctrlText).toBe('b'.repeat(32767));
+  });
+
+  it('sheet 名规范化（去首尾单引号、截断后尾随单引号、代理对截断）与重名去重', () => {
+    const extractSheetNames = (wbXml: string) =>
+      Array.from(wbXml.matchAll(/<sheet name="([^"]*)"/g), m => m[1]);
+
+    const buf1 = buildXlsx([
+      { name: "'quoted'", head: ['v'], rows: [[1]] },
+      { name: "'''multi'''", head: ['v'], rows: [[1]] },
+      { name: "O'Brien", head: ['v'], rows: [[1]] },
+      { name: "\x00'wrapped'\x1b", head: ['v'], rows: [[1]] },
+      { name: "'''", head: ['v'], rows: [[1]] },
+      { name: 'a'.repeat(30) + "'tail", head: ['v'], rows: [[1]] },
+    ]);
+    const names1 = extractSheetNames(parseZip(buf1).find(e => e.name === 'xl/workbook.xml')!.text);
+    expect(names1).toEqual([
+      'quoted',
+      'multi',
+      "O'Brien",
+      'wrapped',
+      'Sheet5',
+      'a'.repeat(30),
+    ]);
+    for (const n of names1) {
+      expect(n.length).toBeGreaterThan(0);
+      expect(n.length).toBeLessThanOrEqual(31);
+      expect(n.startsWith("'")).toBe(false);
+      expect(n.endsWith("'")).toBe(false);
+    }
+
+    const buf2 = buildXlsx([
+      { name: 'Data', head: ['v'], rows: [[1]] },
+      { name: 'data', head: ['v'], rows: [[2]] },
+      { name: 'DATA', head: ['v'], rows: [[3]] },
+      { name: 'data_2', head: ['v'], rows: [[4]] },
+      { name: 's'.repeat(31) + '1', head: ['v'], rows: [[5]] },
+      { name: 's'.repeat(31) + '2', head: ['v'], rows: [[6]] },
+      { name: 's'.repeat(31) + '3', head: ['v'], rows: [[7]] },
+      { name: 'e'.repeat(28) + '😀x1', head: ['v'], rows: [[8]] },
+      { name: 'e'.repeat(28) + '😀x2', head: ['v'], rows: [[9]] },
+    ]);
+    const wb2 = parseZip(buf2).find(e => e.name === 'xl/workbook.xml')!.text;
+    const names2 = extractSheetNames(wb2);
+    expect(names2[0]).toBe('Data');
+    expect(names2[4]).toBe('s'.repeat(31));
+    expect(names2[7]).toBe('e'.repeat(28) + '😀x');
+    expect(names2[8]).toBe('e'.repeat(28) + '_2');
+    expect(new Set(names2.map(n => n.toLowerCase())).size).toBe(names2.length);
+    for (const n of names2) {
+      expect(n.length).toBeGreaterThan(0);
+      expect(n.length).toBeLessThanOrEqual(31);
+      expect(n.startsWith("'")).toBe(false);
+      expect(n.endsWith("'")).toBe(false);
+      expect(n).not.toContain('\uFFFD');
+      const tail = n.charCodeAt(n.length - 1);
+      expect(tail < 0xd800 || tail > 0xdbff).toBe(true);
+    }
+  });
 });
