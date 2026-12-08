@@ -58,4 +58,38 @@ describe('1439 curl 导入诊断', () => {
     expect(diagnoseCurl('GET /_search')).toContain('不是 curl');
     expect(diagnoseCurl('curl -XGET')).toContain('未找到 URL');
   });
+
+  it("POSIX 单引号转义 '\\'' 与续行下 diagnoseCurl 与 parseCurl 口径一致", () => {
+    const singleEsc = `curl -X POST 'http://es:9200/idx/_search' -d '{"q":"it'\\''s ok"}'`;
+    expect(diagnoseCurl(singleEsc)).toBe('');
+    expect(parseCurl(singleEsc)).toEqual({
+      method: 'POST',
+      path: '/idx/_search',
+      body: '{"q":"it\'s ok"}',
+    });
+
+    const multi = "curl -X PUT 'http://es:9200/idx' \\\n  -H 'Content-Type: application/json' \\\n  -d '{\n  \"note\": \"can'\\''t fail\"\n}'";
+    expect(diagnoseCurl(multi)).toBe('');
+    expect(parseCurl(multi)).toEqual({
+      method: 'PUT',
+      path: '/idx',
+      body: '{\n  "note": "can\'t fail"\n}',
+    });
+  });
+
+  it('toCurl 全方法导出（DELETE/PUT/POST/GET/HEAD/PATCH）均可通过诊断并完整还原方法', () => {
+    const cases: Array<[string, string, string | undefined]> = [
+      ['DELETE', '/idx/_doc/1', undefined],
+      ['PUT', '/idx/_doc/1', '{"a":1}'],
+      ['POST', '/idx/_refresh', undefined],
+      ['GET', '/idx/_search', '{"size":5}'],
+      ['HEAD', '/idx', undefined],
+      ['PATCH', '/idx/_update/1', '{"doc":{"a":2}}'],
+    ];
+    for (const [method, path, body] of cases) {
+      const cmd = toCurl(method, path, body);
+      expect(diagnoseCurl(cmd), cmd).toBe('');
+      expect(parseCurl(cmd), cmd).toEqual({ method, path, body: body ?? '' });
+    }
+  });
 });
