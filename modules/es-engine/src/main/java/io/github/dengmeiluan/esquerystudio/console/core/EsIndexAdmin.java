@@ -5715,8 +5715,11 @@ public class EsIndexAdmin {
 
     private Map<String, Object> doBulkRequest(String path, String ndjson) throws IOException {
         org.elasticsearch.client.Request req = new org.elasticsearch.client.Request("POST", path);
-        /* ContentType 不能带 charset——6.x 严格校验拒收 "application/x-ndjson; charset=UTF-8"（406） */
-        req.setEntity(new org.apache.http.entity.StringEntity(ndjson,
+        /* ContentType 不能带 charset——6.x 严格校验拒收 "application/x-ndjson; charset=UTF-8"（406）；
+         * 无 charset 的 ContentType 传给 StringEntity 会回退 ISO-8859-1 导致非 Latin-1 字符损毁为 '?'，
+         * 因此显式编码为 UTF-8 字节数组并通过 ByteArrayEntity 发送。 */
+        req.setEntity(new org.apache.http.entity.ByteArrayEntity(
+                ndjson.getBytes(java.nio.charset.StandardCharsets.UTF_8),
                 org.apache.http.entity.ContentType.create("application/x-ndjson")));
         org.elasticsearch.client.Response resp = performGuarded(req);
         return OBJECT_MAPPER.readValue(org.apache.http.util.EntityUtils.toString(resp.getEntity()), Map.class);
